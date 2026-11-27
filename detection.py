@@ -1,49 +1,135 @@
 
+import os
+import re
 import cv2
 import pytesseract
-from tkinter import filedialog
 from ultralytics import YOLO
 
-# Configuration Tesseract OCR
-pytesseract.pytesseract.tesseract_cmd = (
-    r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+
+# =====================================================
+# CONFIGURATION
+# =====================================================
+
+DOSSIER_PROJET = os.path.dirname(os.path.abspath(__file__))
+
+MODELE_PATH = os.path.join(
+    DOSSIER_PROJET,
+    "yolo11n.pt"
 )
 
-# Charger YOLO
-model = YOLO("yolo11n.pt")
+TESSERACT_PATH = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
 
-# Charger le detecteur de plaques
-plate_cascade = cv2.CascadeClassifier(
-    cv2.data.haarcascades +
+if os.path.exists(TESSERACT_PATH):
+    pytesseract.pytesseract.tesseract_cmd = TESSERACT_PATH
+
+
+# =====================================================
+# VERIFICATION OPENCV
+# =====================================================
+
+if not hasattr(cv2, "CascadeClassifier"):
+    raise RuntimeError(
+        "OpenCV est incorrect ou incompatible. "
+        "Executez : py -m pip uninstall opencv-python "
+        "opencv-contrib-python opencv-python-headless "
+        "opencv-contrib-python-headless -y "
+        "puis : py -m pip install opencv-contrib-python"
+    )
+
+
+# =====================================================
+# CHARGEMENT YOLO
+# =====================================================
+
+if not os.path.exists(MODELE_PATH):
+    raise FileNotFoundError(
+        "Le fichier yolo11n.pt est introuvable dans : "
+        + DOSSIER_PROJET
+    )
+
+model = YOLO(MODELE_PATH)
+
+
+# =====================================================
+# CHARGEMENT CASCADE (OPTIONNEL)
+# =====================================================
+
+cascade_path = os.path.join(
+    cv2.data.haarcascades,
     "haarcascade_russian_plate_number.xml"
 )
 
+plate_cascade = cv2.CascadeClassifier(cascade_path)
+
 if plate_cascade.empty():
-    raise RuntimeError("Detecteur de plaques introuvable")
+    plate_cascade = None
 
 
-# Detection de secours par contours
+# =====================================================
+# NORMALISATION MATRICULE
+# =====================================================
+
+def normaliser_matricule(texte):
+
+    chiffres = re.findall(r"\d+", texte)
+
+    if len(chiffres) >= 2:
+
+        premier = chiffres[0]
+        deuxieme = chiffres[1]
+
+        if len(premier) <= 4 and len(deuxieme) <= 4:
+
+            return premier + " TU " + deuxieme
+
+    return ""
+
+
+# =====================================================
+# DETECTION PLAQUE PAR CONTOURS
+# =====================================================
+
 def detecter_plaque_contours(zone):
 
-    zh, zw = zone.shape[:2]
-
-    if zh < 20 or zw < 60:
+    if zone is None or zone.size == 0:
         return None
 
-    gray = cv2.cvtColor(zone, cv2.COLOR_BGR2GRAY)
-    blur = cv2.bilateralFilter(gray, 11, 17, 17)
-    edges = cv2.Canny(blur, 30, 180)
+    hauteur, largeur = zone.shape[:2]
 
-    kernel = cv2.getStructuringElement(
-        cv2.MORPH_RECT, (5, 3)
+    if hauteur < 20 or largeur < 60:
+        return None
+
+    gris = cv2.cvtColor(
+        zone,
+        cv2.COLOR_BGR2GRAY
     )
 
-    closed = cv2.morphologyEx(
-        edges, cv2.MORPH_CLOSE, kernel
+    flou = cv2.bilateralFilter(
+        gris,
+        11,
+        17,
+        17
+    )
+
+    edges = cv2.Canny(
+        flou,
+        30,
+        180
+    )
+
+    kernel = cv2.getStructuringElement(
+        cv2.MORPH_RECT,
+        (5, 3)
+    )
+
+    edges = cv2.morphologyEx(
+        edges,
+        cv2.MORPH_CLOSE,
+        kernel
     )
 
     contours, _ = cv2.findContours(
-        closed,
+        edges,
         cv2.RETR_EXTERNAL,
         cv2.CHAIN_APPROX_SIMPLE
     )
@@ -51,278 +137,288 @@ def detecter_plaque_contours(zone):
     meilleur = None
     meilleur_score = float("inf")
 
-    for cnt in contours:
+    for contour in contours:
 
-        px, py, pw, ph = cv2.boundingRect(cnt)
+        x, y, w, h = cv2.boundingRect(contour)
 
-        if pw < 60 or ph < 15:
+        if h < 15 or w < 50:
             continue
 
-        ratio = pw / float(ph)
+        ratio = w / float(h)
 
-        if not 2.2 <= ratio <= 6.5:
+        if not 2.0 <= ratio <= 6.5:
             continue
 
-        aire = pw * ph
-        aire_zone = zw * zh
+        aire = w * h
+        aire_zone = largeur * hauteur
 
-        if aire < aire_zone * 0.01 or aire > aire_zone * 0.35:
+        if not 0.005 <= aire / aire_zone <= 0.35:
             continue
 
-        centre_x = (px + pw / 2.0) / zw
-        centre_y = (py + ph / 2.0) / zh
+        centre_x = (x + w / 2) / largeur
 
-        if not 0.22 <= centre_x <= 0.78:
-            continue
-
-        score = (
-            abs(centre_x - 0.5) * 1.5
-            + abs(centre_y - 0.5) * 0.5
-        )
+        score = abs(centre_x - 0.5)
 
         if score < meilleur_score:
+
             meilleur_score = score
-            meilleur = (px, py, pw, ph)
+            meilleur = (x, y, w, h)
 
     return meilleur
 
 
-# Lecture de la plaque avec OCR
+# =====================================================
+# RECHERCHE PLAQUE
+# =====================================================
+
+def trouver_plaque(voiture):
+
+    vh, vw = voiture.shape[:2]
+
+    debut_y = int(vh * 0.35)
+
+    zone = voiture[debut_y:vh, :]
+
+    candidats = []
+
+    if plate_cascade is not None:
+
+        gris = cv2.cvtColor(
+            zone,
+            cv2.COLOR_BGR2GRAY
+        )
+
+        plaques = plate_cascade.detectMultiScale(
+            gris,
+            scaleFactor=1.05,
+            minNeighbors=3,
+            minSize=(50, 15)
+        )
+
+        for x, y, w, h in plaques:
+
+            ratio = w / float(h)
+
+            if 2.0 <= ratio <= 6.5:
+
+                score = (
+                    abs((x + w / 2) / vw - 0.5)
+                    + abs(
+                        (y + h / 2) /
+                        max(1, zone.shape[0]) - 0.55
+                    )
+                )
+
+                candidats.append(
+                    (score, x, y, w, h)
+                )
+
+    if candidats:
+
+        _, x, y, w, h = min(
+            candidats,
+            key=lambda c: c[0]
+        )
+
+        return x, y + debut_y, w, h
+
+    resultat = detecter_plaque_contours(zone)
+
+    if resultat:
+
+        x, y, w, h = resultat
+
+        return x, y + debut_y, w, h
+
+    return None
+
+
+# =====================================================
+# LECTURE OCR
+# =====================================================
+
 def lire_matricule(plaque):
 
     if plaque is None or plaque.size == 0:
         return ""
 
-    gray = cv2.cvtColor(plaque, cv2.COLOR_BGR2GRAY)
+    gris = cv2.cvtColor(
+        plaque,
+        cv2.COLOR_BGR2GRAY
+    )
 
-    gray = cv2.resize(
-        gray,
+    gris = cv2.resize(
+        gris,
         None,
         fx=4,
         fy=4,
         interpolation=cv2.INTER_CUBIC
     )
 
-    gray = cv2.bilateralFilter(gray, 9, 75, 75)
+    gris = cv2.bilateralFilter(
+        gris,
+        9,
+        75,
+        75
+    )
 
-    processed = cv2.threshold(
-        gray,
+    _, seuil = cv2.threshold(
+        gris,
         0,
         255,
         cv2.THRESH_BINARY + cv2.THRESH_OTSU
-    )[1]
-
-    texte = pytesseract.image_to_string(
-        processed,
-        config="--oem 3 --psm 7"
     )
 
-    return " ".join(texte.split())
+    configurations = [
+        "--oem 3 --psm 7 -c tessedit_char_whitelist=0123456789",
+        "--oem 3 --psm 6 -c tessedit_char_whitelist=0123456789"
+    ]
+
+    for configuration in configurations:
+
+        try:
+
+            texte = pytesseract.image_to_string(
+                seuil,
+                config=configuration
+            )
+
+            matricule = normaliser_matricule(texte)
+
+            if matricule:
+                return matricule
+
+        except Exception:
+            continue
+
+    return ""
 
 
-# Detection principale
+# =====================================================
+# DETECTION AUTOMATIQUE
+# =====================================================
+
 def detecter(frame):
 
-    original = frame.copy()
-    h_img, w_img = frame.shape[:2]
+    if frame is None or frame.size == 0:
+        return frame, ""
+
+    image = frame.copy()
+
+    hauteur, largeur = image.shape[:2]
+
     matricule_detecte = ""
 
-    results = model(
+    resultats = model(
         frame,
-        conf=0.50,
-        verbose=False
+        conf=0.35,
+        verbose=False,
+        imgsz=960
     )
 
-    voitures = []
+    vehicules = []
 
-    for result in results:
+    for resultat in resultats:
 
-        for box in result.boxes:
+        for box in resultat.boxes:
 
-            class_id = int(box.cls[0])
+            classe = int(box.cls[0])
 
-            if class_id != 2:
+            # Classe 2 = voiture COCO
+            if classe != 2:
                 continue
 
             confiance = float(box.conf[0])
 
             x1, y1, x2, y2 = map(
-                int, box.xyxy[0]
+                int,
+                box.xyxy[0]
             )
 
-            largeur = x2 - x1
-            hauteur = y2 - y1
+            x1 = max(0, x1)
+            y1 = max(0, y1)
+            x2 = min(largeur, x2)
+            y2 = min(hauteur, y2)
 
-            if largeur < 100 or hauteur < 60:
+            if x2 - x1 < 60 or y2 - y1 < 40:
                 continue
 
-            voitures.append(
-                (confiance, largeur * hauteur,
-                 x1, y1, x2, y2)
+            vehicules.append(
+                (confiance, x1, y1, x2, y2)
             )
 
-    if not voitures:
-        print("Aucune voiture detectee")
-        return frame, ""
+    for confiance, x1, y1, x2, y2 in vehicules:
 
-    voiture = max(voitures, key=lambda v: v[1])
+        voiture = frame[y1:y2, x1:x2]
 
-    _, _, x1, y1, x2, y2 = voiture
-
-    x1 = max(0, x1)
-    y1 = max(0, y1)
-    x2 = min(w_img, x2)
-    y2 = min(h_img, y2)
-
-    vehicle = original[y1:y2, x1:x2]
-
-    if vehicle.size == 0:
-        return frame, ""
-
-    # Cadre vert autour de la voiture
-    cv2.rectangle(
-        frame, (x1, y1), (x2, y2),
-        (0, 255, 0), 3
-    )
-
-    cv2.putText(
-        frame, "CAR",
-        (x1, max(y1 - 10, 25)),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.8, (0, 255, 0), 2
-    )
-
-    # Chercher la plaque
-    vh, vw = vehicle.shape[:2]
-
-    start_y = int(vh * 0.55)
-    end_y = int(vh * 0.95)
-
-    zone = vehicle[start_y:end_y, :]
-
-    gray = cv2.cvtColor(zone, cv2.COLOR_BGR2GRAY)
-
-    plaques = plate_cascade.detectMultiScale(
-        gray,
-        scaleFactor=1.05,
-        minNeighbors=3,
-        minSize=(60, 16)
-    )
-
-    candidats = []
-
-    for px, py, pw, ph in plaques:
-
-        ratio = pw / float(ph)
-
-        if not 2.2 <= ratio <= 6.5:
+        if voiture.size == 0:
             continue
 
-        centre_x = (px + pw / 2.0) / vw
-        position_y = (
-            (py + ph / 2.0) / max(1, zone.shape[0])
+        # Cadre vert : voiture
+        cv2.rectangle(
+            image,
+            (x1, y1),
+            (x2, y2),
+            (0, 255, 0),
+            3
         )
 
-        if not 0.20 <= centre_x <= 0.80:
+        cv2.putText(
+            image,
+            "CAR",
+            (x1, max(y1 - 10, 25)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (0, 255, 0),
+            2
+        )
+
+        position = trouver_plaque(voiture)
+
+        if position is None:
             continue
 
-        if not 0.10 <= position_y <= 0.90:
-            continue
-
-        score = (
-            abs(centre_x - 0.5)
-            + abs(position_y - 0.55) * 0.5
-        )
-
-        candidats.append((score, px, py, pw, ph))
-
-    plaque_box = None
-
-    if candidats:
-        _, px, py, pw, ph = min(
-            candidats, key=lambda c: c[0]
-        )
-        plaque_box = (px, py, pw, ph)
-    else:
-        plaque_box = detecter_plaque_contours(zone)
-
-    # Lire la plaque
-    if plaque_box is not None:
-
-        px, py, pw, ph = plaque_box
+        px, py, pw, ph = position
 
         plaque_x1 = x1 + px
-        plaque_y1 = y1 + start_y + py
+        plaque_y1 = y1 + py
         plaque_x2 = plaque_x1 + pw
         plaque_y2 = plaque_y1 + ph
 
-        plaque_x1 = max(0, plaque_x1)
-        plaque_y1 = max(0, plaque_y1)
-        plaque_x2 = min(w_img, plaque_x2)
-        plaque_y2 = min(h_img, plaque_y2)
-
-        plaque = original[
+        plaque = frame[
             plaque_y1:plaque_y2,
             plaque_x1:plaque_x2
         ]
 
-        matricule_detecte = lire_matricule(plaque).strip()
+        texte = lire_matricule(plaque)
 
-        print("Matricule detectee :", matricule_detecte)
-
+        # Cadre rouge : plaque
         cv2.rectangle(
-            frame,
+            image,
             (plaque_x1, plaque_y1),
             (plaque_x2, plaque_y2),
-            (0, 0, 255), 3
+            (0, 0, 255),
+            3
         )
 
-        etiquette = (
-            "PLAQUE: " + matricule_detecte
-            if matricule_detecte
-            else "PLAQUE NON LUE"
-        )
+        etiquette = texte if texte else "PLAQUE NON LUE"
 
         cv2.putText(
-            frame,
+            image,
             etiquette,
             (plaque_x1, max(plaque_y1 - 10, 25)),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.65, (0, 0, 255), 2
+            0.65,
+            (0, 0, 255),
+            2
         )
 
-    else:
-        print("Plaque non detectee")
+        if texte and not matricule_detecte:
+            matricule_detecte = texte
 
-    return frame, matricule_detecte
+    return image, matricule_detecte
 
 
-# Choisir une image et lancer la detection
-def detecter_image(parent=None):
-
-    chemin = filedialog.askopenfilename(
-        parent=parent,
-        title="Choisir une image",
-        filetypes=[
-            ("Images", "*.jpg *.jpeg *.png")
-        ]
-    )
-
-    if not chemin:
-        print("Aucune image selectionnee")
-        return ""
-
-    image = cv2.imread(chemin)
-
-    if image is None:
-        print("Erreur de lecture de l'image")
-        return ""
-
-    resultat, matricule = detecter(image)
-
-    cv2.imshow("Parking Intelligent", resultat)
-    cv2.waitKey(0)
-    cv2.destroyAllWindows()
-
-    return matricule
-
+# =====================================================
+# FIN
+# =====================================================
